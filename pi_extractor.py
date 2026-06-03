@@ -12,9 +12,17 @@ import calendar
 import datetime
 from collections import defaultdict
 
+try:
+    from PIL import Image, ImageDraw, ImageFont
+    HAS_PIL = True
+except ImportError:
+    HAS_PIL = False
+
+VERSION = "v1.4"
+
 
 class PiExtractorApp:
-    """圓周率區段擷取與搜尋工具 (支援 API 下載 / y-cruncher 計算 / 生日統計)"""
+    """圓周率區段擷取與搜尋工具 (支援 API 下載 / y-cruncher 計算 / 生日統計 / 圖片匯出)"""
 
     # API 常數
     API_URL = "https://api.pi.delivery/v1/pi"
@@ -25,21 +33,26 @@ class PiExtractorApp:
 
     # y-cruncher 門檻
     YCRUNCHER_THRESHOLD = 1_000_000  # 超過 100 萬位用 y-cruncher
+    MAX_DISPLAY_POSITIONS = 500      # 搜尋結果最多顯示的位置數
 
     def __init__(self, root):
         self.root = root
-        self.root.title("Pi Sector Extractor v1.3")
+        self.root.title(f"Pi Sector Extractor {VERSION}")
         self.root.resizable(True, True)
 
+        # 控制變數
         self._cancel_event = threading.Event()
         self._is_downloading = False
 
+        # 記憶體資料
         self._pi_data = ""
         self._pi_start_pos = 0
 
+        # y-cruncher 路徑
         self._ycruncher_path = ""
         self._auto_detect_ycruncher()
 
+        # 建立 UI
         self.notebook = ttk.Notebook(root)
         self.notebook.pack(fill=tk.BOTH, expand=True, padx=8, pady=8)
 
@@ -47,10 +60,11 @@ class PiExtractorApp:
         self._build_search_tab()
         self._build_birthday_stats_tab()
 
+        # 自動調整視窗大小
         self.root.update_idletasks()
-        w = max(self.root.winfo_reqwidth() + 40, 780)
-        h = max(self.root.winfo_reqheight() + 20, 680)
-        self.root.minsize(680, 520)
+        w = max(self.root.winfo_reqwidth() + 40, 800)
+        h = max(self.root.winfo_reqheight() + 20, 720)
+        self.root.minsize(700, 560)
         sw = self.root.winfo_screenwidth()
         sh = self.root.winfo_screenheight()
         x = (sw - w) // 2
@@ -58,7 +72,7 @@ class PiExtractorApp:
         self.root.geometry(f"{w}x{h}+{x}+{y}")
 
     def _auto_detect_ycruncher(self):
-        """自動在同目錄或子目錄找 y-cruncher.exe"""
+        """自動在同目錄或子目錄尋找 y-cruncher.exe"""
         if getattr(sys, "frozen", False):
             base = os.path.dirname(sys.executable)
         else:
@@ -73,21 +87,18 @@ class PiExtractorApp:
         tab = ttk.Frame(self.notebook, padding="20")
         self.notebook.add(tab, text="  下載/計算圓周率  ")
 
-        # 1. 起始位置
         ttk.Label(tab, text="起始位置（小數點後第 N 位）:") \
             .grid(row=0, column=0, sticky=tk.W, pady=6)
         self.entry_start = ttk.Entry(tab, width=28)
         self.entry_start.insert(0, "0")
         self.entry_start.grid(row=0, column=1, pady=6, padx=8)
 
-        # 2. 擷取總位數
         ttk.Label(tab, text="擷取總位數（>100萬自動切換 y-cruncher）:") \
             .grid(row=1, column=0, sticky=tk.W, pady=6)
         self.entry_digits = ttk.Entry(tab, width=28)
         self.entry_digits.insert(0, "100000")
         self.entry_digits.grid(row=1, column=1, pady=6, padx=8)
 
-        # y-cruncher 提示
         if self._ycruncher_path:
             txt = f"已偵測到 y-cruncher: {os.path.basename(os.path.dirname(self._ycruncher_path))}"
             fg = "green"
@@ -98,20 +109,16 @@ class PiExtractorApp:
         ttk.Label(tab, text=txt, foreground=fg) \
             .grid(row=2, column=0, columnspan=2, sticky=tk.W, pady=0)
 
-        # 3. 進度條
         self.progress_var = tk.DoubleVar()
         self.progress_bar = ttk.Progressbar(tab, variable=self.progress_var, maximum=100)
         self.progress_bar.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(20, 10))
 
-        # 4. 狀態列
         self.label_status = ttk.Label(tab, text="準備就緒", font=("Microsoft JhengHei UI", 9, "italic"))
         self.label_status.grid(row=4, column=0, columnspan=2, pady=4)
 
-        # 5. 速度與時間
         self.label_speed = ttk.Label(tab, text="", font=("Microsoft JhengHei UI", 8))
         self.label_speed.grid(row=5, column=0, columnspan=2, pady=2)
 
-        # 按鈕區
         self.btn_start = ttk.Button(tab, text="開始擷取/計算", command=self._on_start_or_cancel)
         self.btn_start.grid(row=6, column=0, columnspan=2, pady=(15, 0), sticky="ew", ipady=4)
 
@@ -122,7 +129,6 @@ class PiExtractorApp:
         tab.columnconfigure(0, weight=1)
         tab.rowconfigure(4, weight=1)
 
-        # 1. 載入檔案
         load_frame = ttk.LabelFrame(tab, text="1. 載入圓周率檔案", padding="10")
         load_frame.grid(row=0, column=0, sticky="ew", pady=(0, 8))
         
@@ -132,40 +138,40 @@ class PiExtractorApp:
         self.label_file_info = ttk.Label(load_frame, text="尚未載入檔案", font=("Microsoft JhengHei UI", 9))
         self.label_file_info.pack(side=tk.LEFT)
 
-        # 2. 搜尋生日 (YYYYMMDD)
-        bday_frame = ttk.LabelFrame(tab, text="2. 搜尋合法生日 (格式: YYYYMMDD)", padding="10")
+        bday_frame = ttk.LabelFrame(tab, text="2. 搜尋合法生日", padding="10")
         bday_frame.grid(row=1, column=0, sticky="ew", pady=(0, 8))
         
         ttk.Label(bday_frame, text="年份範圍:").grid(row=0, column=0, padx=4)
         self.entry_year_start = ttk.Entry(bday_frame, width=6)
         self.entry_year_start.insert(0, "1900")
         self.entry_year_start.grid(row=0, column=1)
-        
         ttk.Label(bday_frame, text="~").grid(row=0, column=2, padx=2)
-        
         self.entry_year_end = ttk.Entry(bday_frame, width=6)
         self.entry_year_end.insert(0, "2026")
         self.entry_year_end.grid(row=0, column=3)
         
-        self.btn_search_bday = ttk.Button(bday_frame, text="搜尋生日", command=self._search_birthdays)
-        self.btn_search_bday.grid(row=0, column=4, padx=16)
+        ttk.Label(bday_frame, text="格式:").grid(row=0, column=4, padx=(16, 4))
+        self.bday_format_var = tk.StringVar(value="YYYYMMDD")
+        ttk.Radiobutton(bday_frame, text="YYYYMMDD", variable=self.bday_format_var, value="YYYYMMDD").grid(row=0, column=5, padx=4)
+        ttk.Radiobutton(bday_frame, text="MMDDYYYY", variable=self.bday_format_var, value="MMDDYYYY").grid(row=0, column=6, padx=4)
+        ttk.Radiobutton(bday_frame, text="DDMMYYYY", variable=self.bday_format_var, value="DDMMYYYY").grid(row=0, column=7, padx=4)
 
-        # 3. 搜尋自訂數字串
-        custom_frame = ttk.LabelFrame(tab, text="3. 搜尋自訂數字串 (如特定日期)", padding="10")
+        self.btn_search_bday = ttk.Button(bday_frame, text="搜尋生日", command=self._search_birthdays)
+        self.btn_search_bday.grid(row=0, column=8, padx=16)
+
+        custom_frame = ttk.LabelFrame(tab, text="3. 搜尋自訂數字串 (至少2位)", padding="10")
         custom_frame.grid(row=2, column=0, sticky="ew", pady=(0, 8))
         
-        ttk.Label(custom_frame, text="數字串 (至少4位):").grid(row=0, column=0, padx=4)
+        ttk.Label(custom_frame, text="數字串:").grid(row=0, column=0, padx=4)
         self.entry_custom = ttk.Entry(custom_frame, width=20)
         self.entry_custom.grid(row=0, column=1)
         
         self.btn_search_custom = ttk.Button(custom_frame, text="搜尋字串", command=self._search_custom)
         self.btn_search_custom.grid(row=0, column=2, padx=16)
 
-        # 狀態
         self.label_search_status = ttk.Label(tab, text="", font=("Microsoft JhengHei UI", 9, "italic"))
         self.label_search_status.grid(row=3, column=0, sticky="w", pady=4)
 
-        # 結果顯示區
         results_frame = ttk.Frame(tab)
         results_frame.grid(row=4, column=0, sticky="nsew")
         results_frame.columnconfigure(0, weight=1)
@@ -179,6 +185,11 @@ class PiExtractorApp:
         sx = ttk.Scrollbar(results_frame, orient=tk.HORIZONTAL, command=self.text_results.xview)
         sx.grid(row=1, column=0, sticky="ew")
         self.text_results.config(yscrollcommand=sy.set, xscrollcommand=sx.set)
+
+        btn_export_txt = ttk.Button(results_frame, text="匯出結果為圖片", command=self._export_text_as_image)
+        btn_export_txt.grid(row=2, column=0, sticky="e", pady=4)
+        if not HAS_PIL:
+            btn_export_txt.config(state=tk.DISABLED, text="匯出圖片 (缺少 Pillow 模組)")
 
     def _build_birthday_stats_tab(self):
         tab = ttk.Frame(self.notebook, padding="16")
@@ -194,8 +205,19 @@ class PiExtractorApp:
         self.entry_stats_year.insert(0, "2000")
         self.entry_stats_year.pack(side=tk.LEFT)
         
+        ttk.Label(ctrl_frame, text="格式:").pack(side=tk.LEFT, padx=(16, 4))
+        self.stats_format_var = tk.StringVar(value="YYYYMMDD")
+        ttk.Radiobutton(ctrl_frame, text="YYYYMMDD", variable=self.stats_format_var, value="YYYYMMDD").pack(side=tk.LEFT, padx=4)
+        ttk.Radiobutton(ctrl_frame, text="MMDDYYYY", variable=self.stats_format_var, value="MMDDYYYY").pack(side=tk.LEFT, padx=4)
+        ttk.Radiobutton(ctrl_frame, text="DDMMYYYY", variable=self.stats_format_var, value="DDMMYYYY").pack(side=tk.LEFT, padx=4)
+
         self.btn_calc_stats = ttk.Button(ctrl_frame, text="計算該年覆蓋率", command=self._calc_birthday_stats)
         self.btn_calc_stats.pack(side=tk.LEFT, padx=16)
+
+        btn_export_stats = ttk.Button(ctrl_frame, text="匯出為圖片", command=self._export_stats_as_image)
+        btn_export_stats.pack(side=tk.RIGHT, padx=4)
+        if not HAS_PIL:
+            btn_export_stats.config(state=tk.DISABLED, text="匯出圖片 (缺少 Pillow 模組)")
 
         self.label_stats_status = ttk.Label(tab, text="請先載入圓周率檔案", font=("Microsoft JhengHei UI", 9, "italic"))
         self.label_stats_status.grid(row=1, column=0, sticky="w", pady=4)
@@ -209,7 +231,6 @@ class PiExtractorApp:
         
         self._current_stats_data = None
 
-    # V1.3 Synchronous load
     def _load_pi_file(self):
         filepath = filedialog.askopenfilename(
             title="選擇圓周率文字檔",
@@ -218,11 +239,15 @@ class PiExtractorApp:
         if not filepath:
             return
 
-        try:
-            self.root.config(cursor="wait")
-            self.label_search_status.config(text="讀取中，請稍候...")
-            self.root.update()
+        self.label_search_status.config(text="檔案載入中，請稍候...")
+        self.btn_load.config(state=tk.DISABLED)
+        self.root.config(cursor="wait")
+        self.root.update()
 
+        threading.Thread(target=self._load_worker, args=(filepath,), daemon=True).start()
+
+    def _load_worker(self, filepath):
+        try:
             with open(filepath, "r", encoding="utf-8") as f:
                 raw_data = f.read().strip()
             
@@ -240,15 +265,16 @@ class PiExtractorApp:
             else:
                 self._pi_start_pos = 0
 
-            self.label_file_info.config(text=f"已載入: {basename} | 範圍: {self._pi_start_pos:,} ~ {self._pi_start_pos + len(self._pi_data):,}")
-            self.label_search_status.config(text="檔案載入完成")
-            self.label_stats_status.config(text="檔案就緒")
-            
+            msg = f"已載入: {basename} | 範圍: {self._pi_start_pos:,} ~ {self._pi_start_pos + len(self._pi_data):,}"
+            self.root.after(0, lambda: self.label_file_info.config(text=msg))
+            self.root.after(0, lambda: self.label_search_status.config(text="檔案載入完成"))
+            self.root.after(0, lambda: self.label_stats_status.config(text="檔案就緒"))
         except Exception as e:
-            messagebox.showerror("載入失敗", f"無法讀取檔案:\n{e}")
-            self.label_search_status.config(text="載入失敗")
+            self.root.after(0, lambda: messagebox.showerror("載入失敗", f"無法讀取檔案:\n{e}"))
+            self.root.after(0, lambda: self.label_search_status.config(text="載入失敗"))
         finally:
-            self.root.config(cursor="")
+            self.root.after(0, lambda: self.btn_load.config(state=tk.NORMAL))
+            self.root.after(0, lambda: self.root.config(cursor=""))
 
     def _show_text(self, text):
         self.text_results.config(state=tk.NORMAL)
@@ -308,7 +334,7 @@ class PiExtractorApp:
         
         try:
             y_end = start_pos + total_digits
-            y_digits = y_end
+            total_to_compute = y_end
             
             # y-cruncher 所在目錄作為工作目錄
             yc_dir = os.path.dirname(self._ycruncher_path)
@@ -324,10 +350,10 @@ class PiExtractorApp:
                 "skip-warnings",
                 "pause:-2",
                 "custom", "pi",
-                "-dec:" + str(y_digits)
+                f"-dec:{total_to_compute}"
             ]
 
-            self.root.after(0, lambda: self.label_status.config(text=f"y-cruncher 計算中... (需運算至 {y_digits:,} 位)"))
+            self.root.after(0, lambda: self.label_status.config(text=f"y-cruncher 計算中... (需運算至 {total_to_compute:,} 位)"))
             self.root.after(0, lambda: self.progress_var.set(50))
 
             process = subprocess.Popen(
@@ -476,25 +502,34 @@ class PiExtractorApp:
             messagebox.showerror("錯誤", "年份必須為數字")
             return
 
+        fmt = self.bday_format_var.get()
+
         self.label_search_status.config(text="正在搜尋所有合法生日...")
         self.btn_search_bday.config(state=tk.DISABLED)
         
-        threading.Thread(target=self._bday_search_worker, args=(y_start, y_end), daemon=True).start()
+        threading.Thread(target=self._bday_search_worker, args=(y_start, y_end, fmt), daemon=True).start()
 
-    def _bday_search_worker(self, y_start, y_end):
+    def _bday_search_worker(self, y_start, y_end, fmt):
         valid_dates = []
         try:
             d = datetime.date(y_start, 1, 1)
             end = datetime.date(y_end, 12, 31)
             while d <= end:
-                valid_dates.append(d.strftime("%Y%m%d"))
+                if fmt == "YYYYMMDD":
+                    s = d.strftime("%Y%m%d")
+                elif fmt == "MMDDYYYY":
+                    s = d.strftime("%m%d%Y")
+                else:
+                    s = d.strftime("%d%m%Y")
+                valid_dates.append((s, d))
                 d += datetime.timedelta(days=1)
         except Exception as e:
             self.root.after(0, lambda: messagebox.showerror("錯誤", f"日期範圍錯誤: {e}"))
             self.root.after(0, lambda: self.btn_search_bday.config(state=tk.NORMAL))
             return
 
-        valid_set = set(valid_dates)
+        valid_map = {item[0]: item[1] for item in valid_dates}
+        valid_set = set(valid_map.keys())
         results = defaultdict(list)
         
         data = self._pi_data
@@ -505,14 +540,15 @@ class PiExtractorApp:
             if chunk in valid_set:
                 results[chunk].append(self._pi_start_pos + i)
 
-        lines = [f"【合法生日搜尋結果】 (格式 YYYYMMDD)"]
+        lines = [f"【合法生日搜尋結果】 (格式: {fmt})"]
         lines.append(f"搜尋範圍: {self._pi_start_pos:,} ~ {self._pi_start_pos + data_len:,}")
         lines.append("-" * 60)
-        lines.append(f"{'日期':<12}{'出現次數':<10}{'起始位置'}")
+        lines.append(f"{'日期':<14}{'出現次數':<10}{'起始位置'}")
         lines.append("-" * 60)
 
         total_found = 0
-        for date_str in sorted(results.keys()):
+        sorted_keys = sorted(results.keys(), key=lambda k: valid_map[k])
+        for date_str in sorted_keys:
             positions = results[date_str]
             count = len(positions)
             total_found += count
@@ -522,8 +558,9 @@ class PiExtractorApp:
             if count > 5:
                 pos_text += " ..."
                 
-            formatted_date = f"{date_str[:4]}/{date_str[4:6]}/{date_str[6:]}"
-            lines.append(f"{formatted_date:<14}{count:<14}{pos_text}")
+            dt = valid_map[date_str]
+            formatted_date = f"{dt.year:04d}/{dt.month:02d}/{dt.day:02d}"
+            lines.append(f"{formatted_date:<16}{count:<14}{pos_text}")
 
         lines.append("-" * 60)
         lines.append(f"共找到 {len(results)} 種不同生日，總計出現 {total_found:,} 次")
@@ -539,8 +576,8 @@ class PiExtractorApp:
             return
             
         query = self.entry_custom.get().strip()
-        if not query.isdigit() or len(query) < 4:
-            messagebox.showerror("錯誤", "搜尋字串必須是至少 4 位的數字！")
+        if not query.isdigit() or len(query) < 2:
+            messagebox.showerror("錯誤", "搜尋字串必須是至少 2 位的數字！")
             return
 
         self.label_search_status.config(text=f"搜尋數字串 {query} ...")
@@ -569,12 +606,13 @@ class PiExtractorApp:
         if positions:
             lines.append("出現位置:")
             chunk_size = 5
-            for i in range(0, min(len(positions), 500), chunk_size):
+            limit = min(len(positions), self.MAX_DISPLAY_POSITIONS)
+            for i in range(0, limit, chunk_size):
                 chunk = positions[i:i+chunk_size]
                 lines.append(", ".join(f"{p:,}" for p in chunk))
             
-            if len(positions) > 500:
-                lines.append("... (僅顯示前500筆)")
+            if len(positions) > self.MAX_DISPLAY_POSITIONS:
+                lines.append(f"... (僅顯示前 {self.MAX_DISPLAY_POSITIONS} 筆)")
         else:
             lines.append("此區段中未找到該數字串。")
 
@@ -594,18 +632,25 @@ class PiExtractorApp:
             messagebox.showerror("錯誤", "年份必須為數字")
             return
 
+        fmt = self.stats_format_var.get()
         self.label_stats_status.config(text="正在計算，請稍候...")
         self.btn_calc_stats.config(state=tk.DISABLED)
         
-        threading.Thread(target=self._stats_worker, args=(year,), daemon=True).start()
+        threading.Thread(target=self._stats_worker, args=(year, fmt), daemon=True).start()
 
-    def _stats_worker(self, year):
+    def _stats_worker(self, year, fmt):
         try:
             d = datetime.date(year, 1, 1)
             end = datetime.date(year, 12, 31)
             valid_dates = []
             while d <= end:
-                valid_dates.append(d.strftime("%Y%m%d"))
+                if fmt == "YYYYMMDD":
+                    s = d.strftime("%Y%m%d")
+                elif fmt == "MMDDYYYY":
+                    s = d.strftime("%m%d%Y")
+                else:
+                    s = d.strftime("%d%m%Y")
+                valid_dates.append(s)
                 d += datetime.timedelta(days=1)
         except Exception as e:
             self.root.after(0, lambda: messagebox.showerror("錯誤", str(e)))
@@ -629,7 +674,12 @@ class PiExtractorApp:
                 if day > days_in_month:
                     month_days.append(None) 
                 else:
-                    date_str = f"{year:04d}{month:02d}{day:02d}"
+                    if fmt == "YYYYMMDD":
+                        date_str = f"{year:04d}{month:02d}{day:02d}"
+                    elif fmt == "MMDDYYYY":
+                        date_str = f"{month:02d}{day:02d}{year:04d}"
+                    else:
+                        date_str = f"{day:02d}{month:02d}{year:04d}"
                     month_days.append(found_counts[date_str])
             grid_data.append(month_days)
 
@@ -639,6 +689,7 @@ class PiExtractorApp:
 
         self._current_stats_data = {
             'year': year,
+            'format': fmt,
             'grid': grid_data,
             'coverage': coverage,
             'found': found_days,
@@ -698,6 +749,79 @@ class PiExtractorApp:
                 if count is not None and count > 0:
                     tc = "white" if count >= 3 else "black"
                     self.stats_canvas.create_text(x1+cell_w/2, y1+cell_h/2, text=str(count), fill=tc, font=("Arial", 7))
+
+    def _export_text_as_image(self):
+        text = self.text_results.get("1.0", tk.END).strip()
+        if not text:
+            messagebox.showwarning("警告", "沒有結果可以匯出！")
+            return
+            
+        save_path = filedialog.asksaveasfilename(
+            title="匯出結果為圖片",
+            defaultextension=".png",
+            filetypes=[("PNG 圖片", "*.png")]
+        )
+        if not save_path:
+            return
+
+        try:
+            lines = text.split('\n')
+            font_size = 14
+            line_height = 20
+            padding = 20
+            
+            width = max(len(line) for line in lines) * 8 + padding * 2
+            width = max(width, 400)
+            height = len(lines) * line_height + padding * 2
+
+            img = Image.new('RGB', (width, height), color=(255, 255, 255))
+            draw = ImageDraw.Draw(img)
+
+            try:
+                font = ImageFont.truetype("msjh.ttc", font_size)
+            except:
+                font = ImageFont.load_default()
+
+            y_text = padding
+            for line in lines:
+                draw.text((padding, y_text), line, font=font, fill=(0, 0, 0))
+                y_text += line_height
+
+            img.save(save_path)
+            messagebox.showinfo("成功", f"圖片已儲存至:\n{save_path}")
+        except Exception as e:
+            messagebox.showerror("匯出失敗", str(e))
+
+    def _export_stats_as_image(self):
+        if not self._current_stats_data:
+            messagebox.showwarning("警告", "請先計算統計圖表！")
+            return
+            
+        save_path = filedialog.asksaveasfilename(
+            title="匯出圖表為圖片",
+            defaultextension=".png",
+            filetypes=[("PNG 圖片", "*.png")]
+        )
+        if not save_path:
+            return
+
+        try:
+            self.root.update()
+            
+            w = self.stats_canvas.winfo_width()
+            h = self.stats_canvas.winfo_height()
+            
+            import io
+            ps = self.stats_canvas.postscript(colormode='color')
+            img = Image.open(io.BytesIO(ps.encode('utf-8')))
+            
+            bg = Image.new("RGB", img.size, (255, 255, 255))
+            bg.paste(img, (0, 0), img.convert('RGBA'))
+            
+            bg.save(save_path, 'PNG')
+            messagebox.showinfo("成功", f"圖表已儲存至:\n{save_path}")
+        except Exception as e:
+            messagebox.showerror("匯出失敗", f"匯出圖表時發生錯誤:\n{e}\n\n可能缺少 Ghostscript，建議使用截圖工具。")
 
 
 if __name__ == "__main__":
